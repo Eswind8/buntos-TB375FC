@@ -39,20 +39,20 @@ jobs:
               rustc --version
               cargo build --release --locked \
                 -p bunt-comp -p bunt-greeter -p bunt-shell \
-                -p bunt-settings -p bunt-packages -p bunt-keyboard
+                -p bunt-settings -p bunt-packages
             '
 
       - name: 收集并打包二进制
         run: |
           set -euxo pipefail
           mkdir -p dist
-          for b in bunt-comp bunt-greeter bunt-lock buntd-setup bunt-settings bunt-shell bunt-packages bunt-keyboard; do
+          for b in bunt-comp bunt-greeter bunt-lock buntd-setup bunt-settings bunt-shell bunt-packages; do
             test -x "target/release/$b"
             cp "target/release/$b" "dist/$b"
             strip "dist/$b" || echo "strip $b failed (ignored)"
           done
           ls -l dist
-          for b in bunt-comp bunt-greeter bunt-settings bunt-shell bunt-packages bunt-keyboard bunt-lock buntd-setup; do
+          for b in bunt-comp bunt-greeter bunt-settings bunt-shell bunt-packages bunt-lock buntd-setup; do
             n=$(grep -a -c "zh-Hans" "dist/$b" || true)
             echo "$b: zh-Hans refs = ${n:-0}"
           done
