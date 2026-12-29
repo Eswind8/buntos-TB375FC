@@ -41,21 +41,39 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             flex bison bc libssl-dev libelf-dev cpio kmod lz4 \
             device-tree-compiler busybox-static \
-            file zstd xz-utils python3
-          # mkbootimg：Ubuntu 包可能太旧、不支持 vendor_boot v4 的 --vendor_ramdisk_fragment。
-          # 先装系统包，再检测；不支持就从 AOSP 官方源码拿最新 mkbootimg.py 兜底（纯 Python，自包含）。
-          sudo apt-get install -y --no-install-recommends mkbootimg || true
-          if ! mkbootimg --help 2>&1 | grep -q -- '--vendor_ramdisk_fragment'; then
-            echo "系统 mkbootimg 不支持 vendor boot v4，改用 AOSP 官方 mkbootimg.py"
-            sudo curl -fsSL \
-              'https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/heads/main/mkbootimg.py?format=TEXT' \
-              | base64 -d | sudo tee /usr/local/bin/mkbootimg >/dev/null
-            sudo chmod +x /usr/local/bin/mkbootimg
-          fi
+            file zstd xz-utils python3 curl ca-certificates
+
+          # mkbootimg：直接安装 AOSP 官方工具集，不依赖发行版包（Ubuntu 的版本可能不支持
+          # vendor_boot v4 的 --vendor_ramdisk_fragment）。
+          # 注意：AOSP 的 mkbootimg.py 第 31 行 `from gki.generate_gki_certificate import ...`，
+          # 所以必须把 gki/ 子目录一起放好；gki/ 没有 __init__.py，用 Python3 命名空间包即可。
+          AOSP='https://android.googlesource.com/platform/system/tools/mkbootimg/+'
+          TOOL=/usr/local/lib/mkbootimg-tool
+          sudo mkdir -p "$TOOL/gki"
+          tmp=$(mktemp -d)
+          mkdir -p "$tmp/gki"
+          fetch() { curl -fsSL "$AOSP/$1?format=TEXT" | base64 -d >"$tmp/$2"; }
+          fetch 'refs/heads/main/mkbootimg.py'                    mkbootimg.py
+          fetch 'refs/heads/main/gki/generate_gki_certificate.py' gki/generate_gki_certificate.py
+          test -s "$tmp/mkbootimg.py"
+          test -s "$tmp/gki/generate_gki_certificate.py"
+          sudo cp "$tmp/mkbootimg.py"                   "$TOOL/mkbootimg.py"
+          sudo cp "$tmp/gki/generate_gki_certificate.py" "$TOOL/gki/generate_gki_certificate.py"
+          rm -rf "$tmp"
+          sudo chmod +x "$TOOL/mkbootimg.py"
+          printf '%s\n' \
+            '#!/bin/sh' \
+            'PYTHONPATH=/usr/local/lib/mkbootimg-tool exec python3 /usr/local/lib/mkbootimg-tool/mkbootimg.py "$@"' \
+            | sudo tee /usr/local/bin/mkbootimg >/dev/null
+          sudo chmod +x /usr/local/bin/mkbootimg
+
+          # 自检：必须能 import 成功且帮助里有 vendor_ramdisk_fragment
+          mkbootimg --help 2>&1 | grep -q -- '--vendor_ramdisk_fragment' \
+            || { echo "mkbootimg 安装失败：--vendor_ramdisk_fragment 不存在"; exit 1; }
           echo "--- 工具版本 ---"
           gcc --version | head -1
           uname -m
-          mkbootimg --help 2>&1 | grep -E -- 'vendor_ramdisk_fragment|header_version' | head -5 || true
+          mkbootimg --help 2>&1 | grep -E -- 'vendor_ramdisk_fragment' | head -3
           busybox 2>&1 | head -1 || true
           dtc --version
 
