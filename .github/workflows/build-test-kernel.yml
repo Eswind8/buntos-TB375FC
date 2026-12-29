@@ -12,6 +12,9 @@
 #   boot.info  版面信息（release/build/sha256/size/profile/commit）
 #   test.dtb   本次内嵌进去的板级树（调试用）
 #   initramfs.cpio.lz4
+#   modules.tar.xz  本次构建的全部内核模块（lib/modules/7.2.12-tb375fc-<n>），必须与 boot.img
+#                   同一次构建；镜像里原有模块是另一套内核配置编的，ABI（struct module 大小）不同，
+#                   modprobe 会 Exec format error。装到真根 /usr/lib/modules 后 depmod -a。
 #
 # 刷入（保持在 _a/slot 不变，见本仓库 kernel/tb375fc/test-kernel/flash-b-test.sh）：
 #   fastboot --slot=b flash boot boot.img
@@ -101,8 +104,13 @@ jobs:
 
       - name: 生成内嵌 DTB 测试内核 boot.img
         # builtin-dtb.py 把板级树和 tb375fc_merge_lk 合并逻辑编进内核，再出 boot.img
+        # 注意：根镜像是扁平的 btrfs（顶层 subvolid=5 就是根），不存在 buntos-full 子卷，
+        # 所以把 dev 配置里的 rootflags=subvol=buntos-full 改为 subvolid=5，否则 initramfs
+        # mount 失败（No such file or directory）停在 initramfs。
         run: |
           cd "$GITHUB_WORKSPACE"
+          sed -i 's/rootflags=subvol=buntos-full/rootflags=subvolid=5/' kernel/tb375fc/test-kernel/profiles/dev.cmdline
+          grep -n 'rootflags=' kernel/tb375fc/test-kernel/profiles/dev.cmdline
           kernel/tb375fc/test-kernel/build-test.sh
 
       - name: 收集产物
@@ -112,6 +120,15 @@ jobs:
           cp -a .handoff/tb375fc-test-kernel/images/boot.info      artifact/boot.info      2>/dev/null || true
           cp -a .handoff/tb375fc-test-kernel/images/test.dtb       artifact/test.dtb       2>/dev/null || true
           cp -a ~/buntos-build/tb375fc/images/initramfs.cpio.lz4   artifact/initramfs.cpio.lz4 2>/dev/null || true
+          # 本次构建的内核模块：与 boot.img 同一次构建，ABI 才匹配
+          rel=$(sed -n 's/^release=//p' artifact/boot.info 2>/dev/null | tail -1)
+          echo "release=$rel"
+          if [ -d "$HOME/buntos-build/tb375fc/modules/lib/modules/$rel" ]; then
+            tar -C "$HOME/buntos-build/tb375fc/modules/lib/modules" -cJf artifact/modules.tar.xz "$rel"
+            echo "modules.tar.xz: $(du -h artifact/modules.tar.xz | cut -f1) ($rel)"
+          else
+            echo "ERROR: modules dir not found for $rel"; exit 1
+          fi
           echo "--- 产物 ---"
           ls -la artifact/
           echo "--- boot.info ---"
