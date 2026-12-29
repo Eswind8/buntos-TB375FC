@@ -1,0 +1,108 @@
+# SPDX-FileCopyrightText: 2026 buntOS contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# TB375FC "内嵌 DTB 测试内核" boot.img 的 arm64 无损编译。
+#
+# 为什么是 arm64：官方 test-kernel 走的是「内嵌 DTB + tb375fc_merge_lk 启动时合并 LK 树」路线，
+# 必须在原生 Linux arm64 环境里编译（官方用 Lima buntos-dev / Debian 13 arm64 VM）。
+# 这里用 GitHub 对公开仓库免费的 ubuntu-24.04-arm 原生 runner 等价替代。
+#
+# 产物（上传为 artifact「tb375fc-test-boot」）：
+#   boot.img   刷入 _b 槽 boot_b 用的镜像（内嵌 DTB + LZ4 initramfs，头部 v4）
+#   boot.info  版面信息（release/build/sha256/size/profile/commit）
+#   test.dtb   本次内嵌进去的板级树（调试用）
+#   initramfs.cpio.lz4
+#
+# 刷入（保持在 _a/slot 不变，见本仓库 kernel/tb375fc/test-kernel/flash-b-test.sh）：
+#   fastboot --slot=b flash boot boot.img
+#   fastboot --slot=b flash vendor_boot <原厂 vendor_boot.img>
+#   fastboot --slot=b flash dtbo <原厂 dtbo.img>
+#   fastboot --set-active=b && fastboot reboot
+name: TB375FC 测试内核 boot.img
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: 编译内嵌 DTB 测试内核 boot.img
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            flex bison bc libssl-dev libelf-dev cpio kmod lz4 \
+            device-tree-compiler busybox-static \
+            file zstd xz-utils python3
+          # mkbootimg：Ubuntu 包可能太旧、不支持 vendor_boot v4 的 --vendor_ramdisk_fragment。
+          # 先装系统包，再检测；不支持就从 AOSP 官方源码拿最新 mkbootimg.py 兜底（纯 Python，自包含）。
+          sudo apt-get install -y --no-install-recommends mkbootimg || true
+          if ! mkbootimg --help 2>&1 | grep -q -- '--vendor_ramdisk_fragment'; then
+            echo "系统 mkbootimg 不支持 vendor boot v4，改用 AOSP 官方 mkbootimg.py"
+            sudo curl -fsSL \
+              'https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/heads/main/mkbootimg.py?format=TEXT' \
+              | base64 -d | sudo tee /usr/local/bin/mkbootimg >/dev/null
+            sudo chmod +x /usr/local/bin/mkbootimg
+          fi
+          echo "--- 工具版本 ---"
+          gcc --version | head -1
+          uname -m
+          mkbootimg --help 2>&1 | grep -E -- 'vendor_ramdisk_fragment|header_version' | head -5 || true
+          busybox 2>&1 | head -1 || true
+          dtc --version
+
+      - name: 环境信息
+        run: |
+          echo "arch=$(uname -m)"
+          echo "cpu=$(nproc)  mem=$(free -h | awk '/^Mem:/{print $2}')"
+          df -h ~ /mnt 2>/dev/null || true
+
+      - name: 编译内核 (build.sh all)
+        # prepare: 从 kernel.org 下 linux-7.2.12.tar.xz(sha256 校验) + evdi，打 239 个补丁，放板级树
+        # config: arm64 defconfig + config/tb375fc.config
+        # kernel: make Image dtbs modules，装到 ~/buntos-build/tb375fc/modules
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          kernel/tb375fc/build.sh all
+
+      - name: 生成 initramfs（无 recovery 菜单）
+        # --no-recovery 跳过需 Rust 静态链接的恢复菜单，依赖最少、最稳。
+        # dev 配置文件自带 buntos.usbshell=1，root 挂不上时也能进 USB 串口 shell。
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          bsp/lenovo-tb375fc/initramfs/mkinitramfs.sh --no-recovery \
+            --modules ~/buntos-build/tb375fc/modules
+
+      - name: 生成内嵌 DTB 测试内核 boot.img
+        # builtin-dtb.py 把板级树和 tb375fc_merge_lk 合并逻辑编进内核，再出 boot.img
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          kernel/tb375fc/test-kernel/build-test.sh
+
+      - name: 收集产物
+        run: |
+          mkdir -p artifact
+          cp -a .handoff/tb375fc-test-kernel/images/boot.img       artifact/boot.img       2>/dev/null || true
+          cp -a .handoff/tb375fc-test-kernel/images/boot.info      artifact/boot.info      2>/dev/null || true
+          cp -a .handoff/tb375fc-test-kernel/images/test.dtb       artifact/test.dtb       2>/dev/null || true
+          cp -a ~/buntos-build/tb375fc/images/initramfs.cpio.lz4   artifact/initramfs.cpio.lz4 2>/dev/null || true
+          echo "--- 产物 ---"
+          ls -la artifact/
+          echo "--- boot.info ---"
+          cat artifact/boot.info 2>/dev/null || true
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: tb375fc-test-boot
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 14
