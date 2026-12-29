@@ -1,0 +1,86 @@
+# 构建含简体中文（zh-Hans）翻译的 buntOS 界面组件（arm64）。
+# 设备现有 buntOS 二进制（runtime 20261127）只内嵌了 en/ko，翻译经 include_str! 编译在程序里，
+# 只能从仓库源码重新构建后替换 /usr/bin/bunt-*。这里在 Debian forky 容器内编译，与设备运行库版本一致。
+name: 构建含简体中文的 buntOS 界面组件
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: 编译 arm64 buntOS 界面组件
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 在 Debian forky 容器中编译
+        run: |
+          set -euxo pipefail
+          docker run --rm \
+            -v "$PWD:/src" -w /src \
+            -e CARGO_TARGET_DIR=/src/target \
+            debian:forky bash -c '
+              set -euxo pipefail
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                ca-certificates curl build-essential pkg-config \
+                libudev-dev libinput-dev libgbm-dev libseat-dev libxkbcommon-dev \
+                libegl-dev libgles-dev libdrm-dev libwayland-dev libpixman-1-dev \
+                libgtk-4-dev libgtk4-layer-shell-dev libpam0g-dev
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+              sh /tmp/rustup-init.sh -y --default-toolchain 1.99.1 --profile minimal
+              . "$HOME/.cargo/env"
+              cargo --version
+              rustc --version
+              cargo build --release --locked \
+                -p bunt-comp -p bunt-greeter -p bunt-shell \
+                -p bunt-settings -p bunt-packages -p bunt-keyboard
+            '
+
+      - name: 收集并打包二进制
+        run: |
+          set -euxo pipefail
+          mkdir -p dist
+          for b in bunt-comp bunt-greeter bunt-lock buntd-setup bunt-settings bunt-shell bunt-packages bunt-keyboard; do
+            test -x "target/release/$b"
+            cp "target/release/$b" "dist/$b"
+            strip "dist/$b" || echo "strip $b failed (ignored)"
+          done
+          ls -l dist
+          for b in bunt-comp bunt-greeter bunt-settings bunt-shell bunt-packages bunt-keyboard bunt-lock buntd-setup; do
+            n=$(grep -a -c "zh-Hans" "dist/$b" || true)
+            echo "$b: zh-Hans refs = ${n:-0}"
+          done
+          tar -C dist -cJf buntos-ui-zh.tar.xz .
+          sha256sum buntos-ui-zh.tar.xz | tee buntos-ui-zh.tar.xz.sha256
+          ls -l buntos-ui-zh.tar.xz
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: buntos-ui-zh
+          path: |
+            buntos-ui-zh.tar.xz
+            buntos-ui-zh.tar.xz.sha256
+          if-no-files-found: error
+
+      - name: 上传到 Release（便于下载）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="ui-zh-$(date +%Y%m%d-%H%M%S)"
+          if gh release create "$tag" buntos-ui-zh.tar.xz buntos-ui-zh.tar.xz.sha256 \
+              --title "含简体中文的 buntOS 界面组件" \
+              --notes "由 workflow run $GITHUB_RUN_ID 构建（commit $GITHUB_SHA）" \
+              --repo "$GITHUB_REPOSITORY"; then
+            echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+            echo "Release: $tag"
+          else
+            echo "release 上传失败（忽略，artifact 仍可用）"
+          fi
